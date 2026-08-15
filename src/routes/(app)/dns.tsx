@@ -1,4 +1,4 @@
-import { Check, Cloud, CloudOff, Pencil, Plus, Search, Trash2, X } from "lucide-solid";
+import { Check, Cloud, CloudOff, Pencil, Plus, Search, Server, Trash2, X } from "lucide-solid";
 import { createMemo, createSignal, For, onMount, Show } from "solid-js";
 import { PageHeader } from "~/components/page-header";
 import { Button } from "~/components/ui/button";
@@ -7,6 +7,12 @@ import { Input } from "~/components/ui/input";
 import { dnsRecordTypes, type DnsRecord, type DnsRecordInput, type Zone } from "~/lib/domain";
 import type { User as AccountUser } from "~/lib/user-store";
 import { cn } from "~/lib/utils";
+
+const backendLabels: Record<string, { label: string; color: string }> = {
+  sqlite: { label: "SQLite (Local)", color: "text-primary" },
+  coredns: { label: "CoreDNS", color: "text-warning" },
+  dnsmasq: { label: "Dnsmasq", color: "text-success" },
+};
 
 export default function DnsPage() {
   const [records, setRecords] = createSignal<DnsRecord[]>([]);
@@ -18,6 +24,7 @@ export default function DnsPage() {
   const [error, setError] = createSignal("");
   const [defaultTtl, setDefaultTtl] = createSignal("Auto");
   const [proxyByDefault, setProxyByDefault] = createSignal(true);
+  const [dnsBackend, setDnsBackend] = createSignal<"sqlite" | "coredns" | "dnsmasq">("sqlite");
 
   onMount(async () => {
     try {
@@ -27,6 +34,7 @@ export default function DnsPage() {
       ]);
       setDefaultTtl(settingsData.user.defaultTtl);
       setProxyByDefault(settingsData.user.proxyByDefault);
+      setDnsBackend(settingsData.user.dnsBackend);
       const activeZone = zoneData.zones[0];
       if (!activeZone) throw new Error("No DNS zone is available.");
       setZone(activeZone);
@@ -116,7 +124,22 @@ export default function DnsPage() {
     <>
       <PageHeader
         title="DNS records"
-        subtitle={`${records().length} records${zone() ? ` for ${zone()!.name}` : ""} · propagation typically under 30 seconds`}
+        subtitle={
+          <>
+            {records().length} records{zone() ? ` for ${zone()!.name}` : ""} · propagation typically under 30 seconds
+            <span class="ml-4 inline-flex items-center gap-1.5">
+              <Server class="size-3" />
+              <span
+                class={cn(
+                  "text-xs font-medium",
+                  backendLabels[dnsBackend()]?.color ?? "text-muted-foreground",
+                )}
+              >
+                {backendLabels[dnsBackend()]?.label ?? dnsBackend()}
+              </span>
+            </span>
+          </>
+        }
         action={
           <Button onClick={addRecord}>
             <Plus class="size-4" />

@@ -16,6 +16,7 @@ export type User = {
   theme: "light" | "dark";
   defaultTtl: string;
   proxyByDefault: boolean;
+  dnsBackend: "sqlite" | "coredns" | "dnsmasq";
 };
 
 type UserRow = {
@@ -27,6 +28,7 @@ type UserRow = {
   theme: "light" | "dark";
   default_ttl: string;
   proxy_by_default: number;
+  dns_backend: string;
 };
 
 const SCRYPT_KEY_LENGTH = 64;
@@ -67,6 +69,7 @@ export function createUserStore(databasePath: string = defaultDatabasePath()) {
       theme TEXT NOT NULL DEFAULT 'dark',
       default_ttl TEXT NOT NULL DEFAULT 'Auto',
       proxy_by_default INTEGER NOT NULL DEFAULT 1,
+      dns_backend TEXT NOT NULL DEFAULT 'sqlite',
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
   `);
@@ -82,6 +85,8 @@ export function createUserStore(databasePath: string = defaultDatabasePath()) {
     database.exec("ALTER TABLE users ADD COLUMN default_ttl TEXT NOT NULL DEFAULT 'Auto'");
   if (!columns.has("proxy_by_default"))
     database.exec("ALTER TABLE users ADD COLUMN proxy_by_default INTEGER NOT NULL DEFAULT 1");
+  if (!columns.has("dns_backend"))
+    database.exec("ALTER TABLE users ADD COLUMN dns_backend TEXT NOT NULL DEFAULT 'sqlite'");
 
   const toUser = (row: UserRow): User => ({
     id: row.id,
@@ -91,6 +96,7 @@ export function createUserStore(databasePath: string = defaultDatabasePath()) {
     theme: row.theme,
     defaultTtl: row.default_ttl,
     proxyByDefault: row.proxy_by_default === 1,
+    dnsBackend: (row.dns_backend as "sqlite" | "coredns" | "dnsmasq") || "sqlite",
   });
 
   return {
@@ -108,6 +114,7 @@ export function createUserStore(databasePath: string = defaultDatabasePath()) {
         theme: "dark" as const,
         defaultTtl: "Auto",
         proxyByDefault: true,
+        dnsBackend: "sqlite" as const,
       };
       database
         .prepare(
@@ -139,11 +146,12 @@ export function createUserStore(databasePath: string = defaultDatabasePath()) {
         theme: "light" | "dark";
         defaultTtl: string;
         proxyByDefault: boolean;
+        dnsBackend: "sqlite" | "coredns" | "dnsmasq";
       },
     ): User | null {
       const result = database
         .prepare(
-          `UPDATE users SET email = ?, display_name = ?, theme = ?, default_ttl = ?, proxy_by_default = ?
+          `UPDATE users SET email = ?, display_name = ?, theme = ?, default_ttl = ?, proxy_by_default = ?, dns_backend = ?
            WHERE id = ?`,
         )
         .run(
@@ -152,6 +160,7 @@ export function createUserStore(databasePath: string = defaultDatabasePath()) {
           input.theme,
           input.defaultTtl,
           Number(input.proxyByDefault),
+          input.dnsBackend,
           id,
         );
       return result.changes ? this.findById(id) : null;

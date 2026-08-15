@@ -5,6 +5,7 @@ import { getUserStore } from "~/lib/user-store";
 
 const SESSION_DURATION_MS = 1000 * 60 * 60 * 24 * 7;
 const ttlOptions = ["Auto", "5 min", "1 hour", "4 hours"];
+const backendOptions = ["sqlite", "coredns", "dnsmasq"] as const;
 
 export function GET() {
   const user = getApiUser();
@@ -28,6 +29,8 @@ export async function PATCH() {
   const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
   const theme = body.theme;
   const defaultTtl = body.defaultTtl;
+  const proxyByDefault = body.proxyByDefault;
+  const dnsBackend = body.dnsBackend;
   if (
     !email.includes("@") ||
     email.length > 254 ||
@@ -36,7 +39,9 @@ export async function PATCH() {
     (theme !== "light" && theme !== "dark") ||
     typeof defaultTtl !== "string" ||
     !ttlOptions.includes(defaultTtl) ||
-    typeof body.proxyByDefault !== "boolean"
+    typeof proxyByDefault !== "boolean" ||
+    typeof dnsBackend !== "string" ||
+    !backendOptions.includes(dnsBackend as "sqlite" | "coredns" | "dnsmasq")
   ) {
     return json({ error: "Invalid account settings." }, 400);
   }
@@ -47,7 +52,8 @@ export async function PATCH() {
       displayName,
       theme,
       defaultTtl,
-      proxyByDefault: body.proxyByDefault,
+      proxyByDefault,
+      dnsBackend: dnsBackend as "sqlite" | "coredns" | "dnsmasq",
     });
     if (!updated) return json({ error: "Account not found." }, 404);
 

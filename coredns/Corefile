@@ -1,0 +1,5 @@
+:53 {
+    file /zone/*.db
+    reload
+}
+prometheus :8080

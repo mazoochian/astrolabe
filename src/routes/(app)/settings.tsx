@@ -1,4 +1,4 @@
-import { Mail, Moon, Save, Sun, User } from "lucide-solid";
+import { Mail, Moon, Save, Server, Sun, User } from "lucide-solid";
 import { createSignal, For, onMount, Show } from "solid-js";
 import { PageHeader } from "~/components/page-header";
 import { useTheme } from "~/components/theme-provider";
@@ -9,6 +9,11 @@ import type { User as AccountUser } from "~/lib/user-store";
 import { cn } from "~/lib/utils";
 
 const themes = ["light", "dark"] as const;
+const backends = [
+  { id: "sqlite", name: "SQLite (Local)", description: "Built-in database, no external dependencies" },
+  { id: "coredns", name: "CoreDNS", description: "High-performance DNS server with plugin architecture" },
+  { id: "dnsmasq", name: "Dnsmasq", description: "Lightweight DNS forwarder and DHCP server" },
+] as const;
 
 export default function SettingsPage() {
   const { theme, setTheme } = useTheme();
@@ -17,6 +22,7 @@ export default function SettingsPage() {
   const [email, setEmail] = createSignal("");
   const [defaultTtl, setDefaultTtl] = createSignal("Auto");
   const [proxyByDefault, setProxyByDefault] = createSignal(true);
+  const [dnsBackend, setDnsBackend] = createSignal<"sqlite" | "coredns" | "dnsmasq">("sqlite");
   const [saving, setSaving] = createSignal(false);
   const [message, setMessage] = createSignal("");
 
@@ -28,6 +34,7 @@ export default function SettingsPage() {
       setEmail(data.user.email);
       setDefaultTtl(data.user.defaultTtl);
       setProxyByDefault(data.user.proxyByDefault);
+      setDnsBackend(data.user.dnsBackend);
       setTheme(data.user.theme);
     } catch (cause) {
       setMessage(cause instanceof Error ? cause.message : "Unable to load account settings.");
@@ -47,6 +54,7 @@ export default function SettingsPage() {
           theme: theme(),
           defaultTtl: defaultTtl(),
           proxyByDefault: proxyByDefault(),
+          dnsBackend: dnsBackend(),
         }),
       });
       setUser(data.user);
@@ -139,6 +147,32 @@ export default function SettingsPage() {
                 class="accent-primary"
               />
             </label>
+          </div>
+        </div>
+
+        <div class="border-t border-border/70 pt-6">
+          <h2 class="text-base font-semibold">DNS Backend</h2>
+          <p class="mt-1 text-xs text-muted-foreground">Select the DNS server backend for your zones.</p>
+          <div class="mt-4 space-y-2">
+            <For each={backends}>
+              {(backend) => (
+                <label class="neo-inset flex items-center gap-3 px-4 py-3 cursor-pointer transition-all hover:bg-accent/50">
+                  <input
+                    type="radio"
+                    name="dnsBackend"
+                    value={backend.id}
+                    checked={dnsBackend() === backend.id}
+                    onChange={() => setDnsBackend(backend.id)}
+                    class="accent-primary"
+                  />
+                  <Server class="size-4 text-primary" />
+                  <div class="flex-1 min-w-0">
+                    <p class="text-sm font-medium truncate">{backend.name}</p>
+                    <p class="text-xs text-muted-foreground truncate">{backend.description}</p>
+                  </div>
+                </label>
+              )}
+            </For>
           </div>
         </div>
 

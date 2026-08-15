@@ -34,6 +34,7 @@ test("persists and authenticates users in SQLite", () => {
       theme: "light",
       defaultTtl: "5 min",
       proxyByDefault: false,
+      dnsBackend: "sqlite",
     });
     assert.equal(updated?.email, "nadia@example.com");
     assert.equal(updated?.theme, "light");

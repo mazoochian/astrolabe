@@ -1,0 +1,46 @@
+version: '3.8'
+
+services:
+  astrolabe-app:
+    build: .
+    ports:
+      - '3000:3000'
+    environment:
+      - ASTROLABE_DATABASE_PATH=/data/astrolabe.db
+      - NODE_ENV=production
+    volumes:
+      - ./data:/data
+    depends_on:
+      - coredns
+      - dnsmasq
+    healthcheck:
+      test: ['CMD', 'curl', '-f', 'http://localhost:3000/health']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  coredns:
+    image: coredns/coredns:latest
+    ports:
+      - '53:53/udp'   # Standard DNS port
+      - '8080:8080'   # Metrics / reload endpoint
+    volumes:
+      - ./coredns/Caddyfile:/etc/coredns/Caddyfile
+      - ./coredns/zones:/zone
+      - ./coredns/data:/data
+    command: -conf /etc/coredns/Caddyfile
+    healthcheck:
+      test: ['CMD', 'curl', '-f', 'http://localhost:8080/health']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  dnsmasq:
+    image: jpillora/dnsmasq
+    ports:
+      - '5353:53/udp'
+    volumes:
+      - ./dnsmasq/dnsmasq.conf:/etc/dnsmasq.conf
+      - ./dnsmasq/dnsmasq.d:/etc/dnsmasq.d
+    command: --log-facility=- 
+    restart: unless-stopped

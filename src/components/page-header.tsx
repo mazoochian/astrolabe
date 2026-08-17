@@ -1,6 +1,6 @@
 import type { JSX } from "solid-js";
 
-export function PageHeader(props: { title: string; subtitle: string; action?: JSX.Element }) {
+export function PageHeader(props: { title: string; subtitle: JSX.Element; action?: JSX.Element }) {
   return (
     <header class="flex flex-wrap items-end justify-between gap-4">
       <div>

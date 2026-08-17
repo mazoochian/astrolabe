@@ -2,6 +2,9 @@ import { getQuery, readBody } from "vinxi/http";
 import { getApiUser, json } from "~/lib/api-auth";
 import { getControlPlaneStore } from "~/lib/control-plane-store";
 import { dnsRecordTypes, type DnsRecordInput } from "~/lib/domain";
+import { createRateLimiter, validateRecordInput } from "~/lib/dns-security";
+
+const mutationLimiter = createRateLimiter({ limit: 60, windowMs: 60_000 });
 
 export function GET() {
   const user = getApiUser();
@@ -24,19 +27,22 @@ export async function PATCH() {
 export async function DELETE() {
   const user = getApiUser();
   if (!user) return json({ error: "Unauthorized." }, 401);
+  if (!mutationLimiter.allow(user.id)) return json({ error: "Rate limit exceeded." }, 429);
 
   const body = await safeBody();
   const id = typeof body?.id === "string" ? body.id : "";
   if (!id) return json({ error: "id is required." }, 400);
 
-  return getControlPlaneStore().deleteRecord(user.id, id)
-    ? new Response(null, { status: 204 })
-    : json({ error: "DNS record not found." }, 404);
+  const store = getControlPlaneStore();
+  const deleted = store.deleteRecord(user.id, id);
+  store.recordAudit({ userId: user.id, actorId: user.id, action: "dns.delete", resource: `record:${id}`, result: deleted ? "success" : "not_found" });
+  return deleted ? new Response(null, { status: 204 }) : json({ error: "DNS record not found." }, 404);
 }
 
 async function writeRecord(mode: "create" | "update") {
   const user = getApiUser();
   if (!user) return json({ error: "Unauthorized." }, 401);
+  if (!mutationLimiter.allow(user.id)) return json({ error: "Rate limit exceeded." }, 429);
 
   const body = await safeBody();
   if (!body) return json({ error: "The request body must be valid JSON." }, 400);
@@ -48,6 +54,7 @@ async function writeRecord(mode: "create" | "update") {
     mode === "create"
       ? store.createRecord(user.id, typeof body.zoneId === "string" ? body.zoneId : "", input)
       : store.updateRecord(user.id, typeof body.id === "string" ? body.id : "", input);
+  store.recordAudit({ userId: user.id, actorId: user.id, action: `dns.${mode}`, resource: record ? `record:${record.id}` : "record:unknown", result: record ? "success" : "not_found" });
 
   return record
     ? json({ record }, mode === "create" ? 201 : 200)
@@ -83,5 +90,6 @@ function parseRecord(body: Record<string, unknown>): DnsRecordInput | null {
   ) {
     return null;
   }
-  return { type: type as DnsRecordInput["type"], name, content, ttl, proxied: body.proxied };
+  const input = { type: type as DnsRecordInput["type"], name, content, ttl, proxied: body.proxied };
+  return validateRecordInput(input) ? input : null;
 }

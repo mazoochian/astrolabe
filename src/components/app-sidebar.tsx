@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   Sun,
   Users,
+  History,
 } from "lucide-solid";
 import { createSignal, For, onMount, Show } from "solid-js";
 import { useTheme } from "~/components/theme-provider";
@@ -21,6 +22,7 @@ const items = [
   { title: "DNS", url: "/dns", icon: Network },
   { title: "TLS / SSL", url: "/tls", icon: ShieldCheck },
   { title: "Access", url: "/access", icon: Users },
+  { title: "Audit", url: "/audit", icon: History },
   { title: "Settings", url: "/settings", icon: Settings },
 ] as const;
 

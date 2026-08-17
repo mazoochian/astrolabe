@@ -20,14 +20,12 @@ export class DnsmasqClient {
   private username: string | undefined;
   private password: string | undefined;
   private timeout: number;
-  private reloadCommand: string | undefined;
 
   constructor(config: DnsmasqClientConfig) {
-    this.baseUrl = config.baseUrl?.replace(/\/$/);
+    this.baseUrl = config.baseUrl?.replace(/\/$/, "");
     this.username = config.username;
     this.password = config.password;
     this.timeout = config.timeout ?? 5000;
-    this.reloadCommand = config.reloadCommand;
   }
 
   private getAuthHeader(): string | undefined {
@@ -58,6 +56,7 @@ export class DnsmasqClient {
     try {
       const response = await fetch(`${this.baseUrl}${endpoint}`, {
         ...options,
+        redirect: "error",
         headers,
         signal: controller.signal,
       });
@@ -105,10 +104,8 @@ export class DnsmasqClient {
   }
 
   private async reloadViaSighup(): Promise<{ success: boolean; method: "sighup"; error?: string }> {
-    const command = this.reloadCommand || "pkill -HUP dnsmasq";
-
     return new Promise((resolve) => {
-      const child = spawn(command, { shell: true });
+      const child = spawn("pkill", ["-HUP", "dnsmasq"], { shell: false });
 
       child.on("close", (code) => {
         if (code === 0) {
@@ -175,7 +172,7 @@ export class DnsmasqClient {
     }
 
     // Try SIGHUP as a connectivity test (just check if process exists)
-    if (this.reloadCommand) {
+    if (!this.baseUrl) {
       try {
         const { spawnSync } = await import("node:child_process");
         const result = spawnSync("pgrep", ["dnsmasq"]);

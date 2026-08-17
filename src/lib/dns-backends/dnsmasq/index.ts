@@ -1,17 +1,17 @@
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync } from "node:fs";
 import { join, dirname } from "node:path";
-import type { Zone, DnsRecord, DnsRecordInput, ZoneInput } from "~/lib/domain";
-import type { DnsmasqBackendConfig, BackendHealth, BackendStatus } from "../types";
+import type { Zone, DnsRecord, DnsRecordInput } from "../../domain.ts";
+import type { DnsmasqBackendConfig, BackendHealth, BackendStatus, ZoneInput, DnsBackend } from "../types.ts";
 import {
   generateDnsmasqZoneConfig,
   generateDnsmasqMainConfig,
   parseDnsmasqConfig,
   recordsFromDnsmasqParsed,
-  generateDnsmasqConfigForZone,
-} from "./config";
-import { DnsmasqClient, createDnsmasqClient } from "./client";
+} from "./config.ts";
+import { createDnsmasqClient } from "./client.ts";
+import { validateZoneName } from "../../dns-security.ts";
 
-export function createDnsmasqBackend(config: DnsmasqBackendConfig) {
+export function createDnsmasqBackend(config: DnsmasqBackendConfig): DnsBackend {
   const client = createDnsmasqClient({
     apiUrl: config.apiUrl,
     apiUser: config.apiUser,
@@ -93,7 +93,7 @@ export function createDnsmasqBackend(config: DnsmasqBackendConfig) {
     },
 
     // Zone management
-    async listZones(userId: string): Promise<Zone[]> {
+    async listZones(): Promise<Zone[]> {
       scanZones();
       return Array.from(zoneIndex.values());
     },
@@ -108,6 +108,7 @@ export function createDnsmasqBackend(config: DnsmasqBackendConfig) {
 
     async createZone(userId: string, zoneInput: ZoneInput): Promise<Zone> {
       const zoneName = zoneInput.name.endsWith(".") ? zoneInput.name.slice(0, -1) : zoneInput.name;
+      if (!validateZoneName(zoneName)) throw new Error("Invalid zone name");
 
       if (zoneIndex.has(zoneName)) {
         throw new Error(`Zone ${zoneName} already exists`);
@@ -134,6 +135,7 @@ export function createDnsmasqBackend(config: DnsmasqBackendConfig) {
 
       if (zoneInput.name && zoneInput.name !== zone.name) {
         const newZoneName = zoneInput.name.endsWith(".") ? zoneInput.name.slice(0, -1) : zoneInput.name;
+        if (!validateZoneName(newZoneName)) throw new Error("Invalid zone name");
         const newZone: Zone = {
           ...zone,
           id: `dnsmasq-${newZoneName}`,

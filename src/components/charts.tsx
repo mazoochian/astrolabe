@@ -1,9 +1,9 @@
 import { For } from "solid-js";
-import type { latencySeries, trafficSeries } from "~/lib/mock-data";
+import type { latencySeries } from "~/lib/mock-data";
 
 const chartTone = ["var(--chart-2)", "var(--chart-1)", "var(--chart-4)", "var(--chart-5)"];
 
-export function TrafficChart(props: { data: typeof trafficSeries }) {
+export function TrafficChart(props: { data: ReadonlyArray<{ t: string; requests: number; cached: number }> }) {
   const width = 400;
   const height = 200;
   const padding = 40;

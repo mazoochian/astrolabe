@@ -1,4 +1,4 @@
-import type { Zone, DnsRecord, DnsRecordInput } from "~/lib/domain";
+import type { Zone, DnsRecord } from "../../domain.ts";
 
 export interface ZoneFileOptions {
   defaultTtl: number;
@@ -96,7 +96,8 @@ export function generateZoneFile(
     lines.push(`; ${type} Records`);
     for (const record of typeRecords) {
       const name = record.name === "@" || record.name === zone.name ? "@" : record.name;
-      const content = formatRecordContent(record.type, record.content, zoneName);
+      const content = formatRecordContent(record.type, record.content);
+      lines.push(`; astrolabe-id: ${encodeURIComponent(record.id)}`);
       lines.push(`${name} IN ${type} ${content}`);
     }
     lines.push("");
@@ -108,7 +109,8 @@ export function generateZoneFile(
     lines.push(`; ${type} Records`);
     for (const record of typeRecords) {
       const name = record.name === "@" || record.name === zone.name ? "@" : record.name;
-      const content = formatRecordContent(record.type, record.content, zoneName);
+      const content = formatRecordContent(record.type, record.content);
+      lines.push(`; astrolabe-id: ${encodeURIComponent(record.id)}`);
       lines.push(`${name} IN ${type} ${content}`);
     }
     lines.push("");
@@ -125,7 +127,7 @@ function generateSerial(date: Date): number {
   return parseInt(`${year}${month}${day}01`, 10);
 }
 
-function formatRecordContent(type: string, content: string, zoneName: string): string {
+function formatRecordContent(type: string, content: string): string {
   switch (type) {
     case "MX":
       // MX format: priority target
@@ -167,11 +169,20 @@ export function parseZoneFile(content: string, zoneName: string): ParsedZoneFile
   let currentTtl = 300;
   let inSoa = false;
   let soaParts: string[] = [];
+  let pendingAstrolabeId: string | undefined;
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
 
-    // Skip comments and empty lines
+    // Preserve Astrolabe record IDs while ignoring other comments.
+    if (line.startsWith("; astrolabe-id: ")) {
+      try {
+        pendingAstrolabeId = decodeURIComponent(line.slice("; astrolabe-id: ".length));
+      } catch {
+        pendingAstrolabeId = undefined;
+      }
+      continue;
+    }
     if (!line || line.startsWith(";")) continue;
 
     // Handle $ORIGIN
@@ -222,6 +233,11 @@ export function parseZoneFile(content: string, zoneName: string): ParsedZoneFile
     // Parse record
     const record = parseRecordLine(line, currentOrigin, currentTtl);
     if (!record) continue;
+
+    if (pendingAstrolabeId) {
+      record.comment = `astrolabe-id:${pendingAstrolabeId}`;
+      pendingAstrolabeId = undefined;
+    }
 
     // Handle SOA specially - check for opening parenthesis
     if (record.type === "SOA") {
@@ -305,7 +321,7 @@ function parseRecordLine(
   return {
     name: normalizeName(name, origin),
     type: type.toUpperCase(),
-    ttl,
+    ttl: ttl ?? defaultTtl,
     class: className,
     content: content.replace(/^"|"$/g, ""), // Remove surrounding quotes
   };

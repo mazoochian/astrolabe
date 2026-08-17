@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { ApiToken, Certificate, DnsRecord, DnsRecordInput, Member, Zone } from "~/lib/domain";
+import { validateZoneName } from "./dns-security.ts";
 
 type ZoneRow = { id: string; name: string; status: Zone["status"] };
 type DnsRecordRow = {
@@ -132,6 +133,10 @@ export function createControlPlaneStore(databasePath: string = defaultDatabasePa
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
     CREATE TABLE IF NOT EXISTS access_seeded (user_id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS audit_events (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL, actor_id TEXT NOT NULL, action TEXT NOT NULL,
+      resource TEXT NOT NULL, result TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
   `);
 
   const toZone = (row: ZoneRow): Zone => ({ ...row });
@@ -248,6 +253,51 @@ export function createControlPlaneStore(databasePath: string = defaultDatabasePa
       ).map(toZone);
     },
 
+    createZone(userId: string, input: { name: string; status?: Zone["status"] }): Zone {
+      if (!validateZoneName(input.name)) throw new Error("Invalid zone name");
+      seedForUser(userId);
+      const count = database.prepare("SELECT COUNT(*) AS count FROM zones WHERE user_id = ?").get(userId) as { count: number };
+      if (count.count >= 100) throw new Error("Zone limit exceeded");
+      const zone: Zone = { id: randomUUID(), name: input.name, status: input.status ?? "Active" };
+      database.prepare("INSERT INTO zones (id, user_id, name, status) VALUES (?, ?, ?, ?)")
+        .run(zone.id, userId, zone.name, zone.status);
+      return zone;
+    },
+
+    updateZone(userId: string, id: string, input: { name?: string; status?: Zone["status"] }): Zone | null {
+      if (input.name !== undefined && !validateZoneName(input.name)) throw new Error("Invalid zone name");
+      const current = database.prepare("SELECT id, name, status FROM zones WHERE id = ? AND user_id = ?")
+        .get(id, userId) as ZoneRow | undefined;
+      if (!current) return null;
+      const zone = { ...toZone(current), ...input };
+      database.prepare("UPDATE zones SET name = ?, status = ? WHERE id = ? AND user_id = ?")
+        .run(zone.name, zone.status, id, userId);
+      return zone;
+    },
+
+    deleteZone(userId: string, id: string): boolean {
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const ownedZone = database
+          .prepare("SELECT id FROM zones WHERE id = ? AND user_id = ?")
+          .get(id, userId);
+        if (!ownedZone) {
+          database.exec("ROLLBACK");
+          return false;
+        }
+        database.prepare("DELETE FROM dns_records WHERE zone_id = ?").run(id);
+        database.prepare("DELETE FROM certificates WHERE zone_id = ?").run(id);
+        const deleted = database
+          .prepare("DELETE FROM zones WHERE id = ? AND user_id = ?")
+          .run(id, userId).changes > 0;
+        database.exec("COMMIT");
+        return deleted;
+      } catch (error) {
+        database.exec("ROLLBACK");
+        throw error;
+      }
+    },
+
     listRecords(userId: string, zoneId: string): DnsRecord[] {
       seedForUser(userId);
       return (
@@ -267,6 +317,8 @@ export function createControlPlaneStore(databasePath: string = defaultDatabasePa
         .prepare("SELECT id FROM zones WHERE id = ? AND user_id = ?")
         .get(zoneId, userId);
       if (!zone) return null;
+      const count = database.prepare("SELECT COUNT(*) AS count FROM dns_records WHERE zone_id = ?").get(zoneId) as { count: number };
+      if (count.count >= 1_000) throw new Error("Record limit exceeded");
 
       const record = { id: randomUUID(), zoneId, ...input };
       insertRecord.run(
@@ -304,6 +356,16 @@ export function createControlPlaneStore(databasePath: string = defaultDatabasePa
         )
         .run(id, userId);
       return result.changes > 0;
+    },
+
+    recordAudit(event: { userId: string; actorId: string; action: string; resource: string; result: string }): void {
+      database.prepare("INSERT INTO audit_events (id, user_id, actor_id, action, resource, result) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(randomUUID(), event.userId, event.actorId, event.action, event.resource, event.result);
+    },
+
+    listAudit(userId: string, limit = 100) {
+      return database.prepare("SELECT id, actor_id AS actorId, action, resource, result, created_at AS createdAt FROM audit_events WHERE user_id = ? ORDER BY created_at DESC LIMIT ?")
+        .all(userId, Math.max(1, Math.min(limit, 100)));
     },
 
     listCertificates(userId: string, zoneId: string): Certificate[] {

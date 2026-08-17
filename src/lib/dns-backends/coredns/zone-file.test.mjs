@@ -1,5 +1,9 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createCoreDnsBackend } from "./index.ts";
 import {
   generateZoneFile,
   parseZoneFile,
@@ -27,6 +31,49 @@ const testRecords = [
   { id: "6", zoneId: "1", type: "TXT", name: "@", content: "v=spf1 include:example.com ~all", ttl: "300", proxied: false },
   { id: "7", zoneId: "1", type: "NS", name: "sub", content: "ns1.sub.example.com", ttl: "300", proxied: false },
 ];
+
+describe("CoreDNS filesystem adapter", () => {
+  test("uses the created record ID for get, update, and delete", async (t) => {
+    const rootDir = mkdtempSync(join(tmpdir(), "astrolabe-coredns-"));
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({ ok: true });
+    t.after(() => {
+      globalThis.fetch = originalFetch;
+      rmSync(rootDir, { recursive: true, force: true });
+    });
+
+    const backend = createCoreDnsBackend({
+      configDir: join(rootDir, "config"),
+      zonesDir: join(rootDir, "zones"),
+      reloadUrl: "http://coredns.test",
+      ...defaultOptions,
+    });
+    const zone = await backend.createZone("user-1", { name: "example.com" });
+    const created = await backend.createRecord("user-1", zone.id, {
+      type: "A",
+      name: "www",
+      content: "192.0.2.10",
+      ttl: "300",
+      proxied: false,
+    });
+
+    const fetched = await backend.getRecord("user-1", zone.id, created.id);
+    assert.equal(fetched?.id, created.id);
+
+    const updated = await backend.updateRecord("user-1", zone.id, created.id, {
+      type: "A",
+      name: "www",
+      content: "192.0.2.11",
+      ttl: "300",
+      proxied: false,
+    });
+    assert.equal(updated.id, created.id);
+    assert.equal(updated.content, "192.0.2.11");
+
+    assert.equal(await backend.deleteRecord("user-1", zone.id, created.id), true);
+    assert.equal(await backend.getRecord("user-1", zone.id, created.id), null);
+  });
+});
 
 describe("CoreDNS Zone File Generator", () => {
   test("generates valid zone file with all record types", () => {

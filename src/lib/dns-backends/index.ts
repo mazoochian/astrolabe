@@ -3,22 +3,24 @@ import type {
   BackendConfig,
   BackendRegistry,
   BackendType,
-} from "./types";
+} from "./types.ts";
 
 type BackendFactory = (config: BackendConfig) => Promise<DnsBackend>;
 
 const backendFactories: Record<BackendType, BackendFactory> = {
   sqlite: async () => {
-    const { createSqliteBackend } = await import("./sqlite");
+    const { createSqliteBackend } = await import("./sqlite/index.ts");
     return createSqliteBackend();
   },
   coredns: async (config) => {
-    const { createCoreDnsBackend } = await import("./coredns");
-    return createCoreDnsBackend(config);
+    if (!config.coredns) throw new Error("CoreDNS configuration is required");
+    const { createCoreDnsBackend } = await import("./coredns/index.ts");
+    return createCoreDnsBackend(config.coredns);
   },
   dnsmasq: async (config) => {
-    const { createDnsmasqBackend } = await import("./dnsmasq");
-    return createDnsmasqBackend(config);
+    if (!config.dnsmasq) throw new Error("DNSmasq configuration is required");
+    const { createDnsmasqBackend } = await import("./dnsmasq/index.ts");
+    return createDnsmasqBackend(config.dnsmasq);
   },
 };
 
@@ -59,13 +61,20 @@ class BackendRegistryImpl implements BackendRegistry {
 
 export const backendRegistry = new BackendRegistryImpl();
 
+export function createBackendRegistry(): BackendRegistry { return new BackendRegistryImpl(); }
+
 export async function createBackend(config: BackendConfig): Promise<DnsBackend> {
+  return createBackendForRegistry(config, backendRegistry);
+}
+
+export async function createBackendForRegistry(config: BackendConfig, registry: BackendRegistry): Promise<DnsBackend> {
   const factory = backendFactories[config.type];
   if (!factory) {
     throw new Error(`Unknown backend type: ${config.type}`);
   }
   const backend = await factory(config);
-  backendRegistry.register(backend);
+  Object.assign(backend, { id: config.id, name: config.name, config });
+  registry.register(backend);
   return backend;
 }
 
@@ -75,4 +84,6 @@ export function getAvailableBackendTypes(): BackendType[] {
 
 export function getBackendFactory(type: BackendType): BackendFactory | undefined {
   return backendFactories[type];
-}export * from './sync';
+}
+
+export * from "./sync.ts";

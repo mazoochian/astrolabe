@@ -1,13 +1,49 @@
-import type {
-  BackendType,
-  BackendConfig,
-  ZonesResult,
-  RecordsResult,
-  SyncResult,
-  ZoneInput,
-  DnsRecordInput,
-} from "./types";
-import { backendRegistry } from "./index";
+import type { DnsRecord, DnsRecordInput, Zone } from "../domain.ts";
+import { backendRegistry } from "./index.ts";
+import type { BackendRegistry, DnsBackend } from "./types.ts";
+import { createHash } from "node:crypto";
+
+const RECORD_TYPE_CARDINALITY: Record<DnsRecord["type"], "multi" | "singleton"> = {
+  A: "multi",
+  AAAA: "multi",
+  MX: "multi",
+  NS: "multi",
+  TXT: "multi",
+  SRV: "multi",
+  CAA: "multi",
+  CNAME: "singleton",
+};
+
+function isSingletonRecordType(type: DnsRecord["type"]): boolean {
+  return RECORD_TYPE_CARDINALITY[type] === "singleton";
+}
+
+export type WriteThroughOperation = "create" | "update" | "delete";
+export type SecondaryFailure = { secondaryBackendId: string; code: "SECONDARY_WRITE_FAILED" };
+
+export class WriteThroughPartialError extends Error {
+  readonly retryGuidance = "Reconcile the failed secondaries using the reconciliation ID; do not retry the primary mutation.";
+  readonly operation: WriteThroughOperation;
+  readonly primaryResult: DnsRecord | boolean;
+  readonly successfulSecondaryIds: string[];
+  readonly failures: SecondaryFailure[];
+  readonly reconciliationId: string;
+  constructor(
+    operation: WriteThroughOperation,
+    primaryResult: DnsRecord | boolean,
+    successfulSecondaryIds: string[],
+    failures: SecondaryFailure[],
+    reconciliationId: string,
+  ) {
+    super("Primary mutation committed, but secondary propagation was incomplete.");
+    this.name = "WriteThroughPartialError";
+    this.operation = operation;
+    this.primaryResult = primaryResult;
+    this.successfulSecondaryIds = successfulSecondaryIds;
+    this.failures = failures;
+    this.reconciliationId = reconciliationId;
+  }
+}
 
 /**
  * Options for syncing between backends
@@ -25,6 +61,7 @@ export interface SyncOptions {
   dryRun?: boolean;
   /** Optional callback to track sync progress */
   onProgress?: (progress: { zones: number; records: number }) => void;
+  registry?: BackendRegistry;
 }
 
 /**
@@ -37,6 +74,18 @@ export interface WriteThroughOptions {
   secondaryBackendIds: string[];
   /** User ID to operate for */
   userId: string;
+  registry?: BackendRegistry;
+}
+
+export function validateWriteThroughBackendIds(primaryBackendId: string, secondaryBackendIds: string[]): boolean {
+  return !secondaryBackendIds.includes(primaryBackendId)
+    && new Set(secondaryBackendIds).size === secondaryBackendIds.length;
+}
+
+function assertValidWriteThroughBackendIds(primaryBackendId: string, secondaryBackendIds: string[]): void {
+  if (!validateWriteThroughBackendIds(primaryBackendId, secondaryBackendIds)) {
+    throw new Error("Secondary backend IDs must be unique and must not include the primary backend ID");
+  }
 }
 
 /**
@@ -51,6 +100,43 @@ export interface SyncResult {
   errors: string[];
 }
 
+async function getPrimaryZone(
+  primaryBackend: DnsBackend,
+  userId: string,
+  zoneId: string,
+): Promise<Zone> {
+  const zone = await primaryBackend.getZone(userId, zoneId);
+  if (!zone) throw new Error(`Primary zone ${zoneId} not found`);
+  return zone;
+}
+
+async function findSecondaryZone(
+  secondaryBackend: DnsBackend,
+  userId: string,
+  zoneName: string,
+): Promise<Zone | undefined> {
+  return (await secondaryBackend.listZones(userId)).find((zone) => zone.name === zoneName);
+}
+
+async function ensureSecondaryZone(
+  secondaryBackend: DnsBackend,
+  userId: string,
+  primaryZone: Zone,
+): Promise<Zone> {
+  const existing = await findSecondaryZone(secondaryBackend, userId, primaryZone.name);
+  if (existing) return existing;
+  try {
+    return await secondaryBackend.createZone(userId, {
+      name: primaryZone.name,
+      status: primaryZone.status,
+    });
+  } catch (error) {
+    const concurrentlyCreated = await findSecondaryZone(secondaryBackend, userId, primaryZone.name);
+    if (concurrentlyCreated) return concurrentlyCreated;
+    throw error;
+  }
+}
+
 /**
  * Syncs zones and records from a source backend to a target backend.
  * @param options.syncOptions - Configuration for the sync operation
@@ -58,8 +144,9 @@ export interface SyncResult {
  */
 export async function syncBackends(options: SyncOptions): Promise<SyncResult> {
   const { sourceBackendId, targetBackendId, userId, zoneNames, dryRun, onProgress } = options;
-  const sourceBackend = backendRegistry.get(sourceBackendId);
-  const targetBackend = backendRegistry.get(targetBackendId);
+  const registry = options.registry ?? backendRegistry;
+  const sourceBackend = registry.get(sourceBackendId);
+  const targetBackend = registry.get(targetBackendId);
 
   if (!sourceBackend) {
     throw new Error(`Source backend ${sourceBackendId} not found`);
@@ -73,26 +160,22 @@ export async function syncBackends(options: SyncOptions): Promise<SyncResult> {
   let recordsSynced = 0;
 
   try {
-    // Get zones from source backend
-    const sourceZones: ZonesResult = await sourceBackend.listZones(userId);
+    const sourceZones = await sourceBackend.listZones(userId);
     const zonesToSync = zoneNames 
       ? sourceZones.filter(z => zoneNames!.includes(z.name)) 
       : sourceZones;
 
     // Process each zone
     for (const zone of zonesToSync) {
-      // Get zone from target backend (try by ID or name)
-      let targetZone = await targetBackend.getZone(userId, zone.id);
-      if (!targetZone) {
-        targetZone = await targetBackend.listZones(userId)
-          .find(z => z.name === zone.name) || 
-          await targetBackend.getZone(userId, zone.name.replace(/^[^-]+-/, ""));
-      }
+      let targetZone = (await targetBackend.listZones(userId)).find((candidate) => candidate.name === zone.name)
+        ?? await targetBackend.getZone(userId, zone.id);
+      const sourceRecords = await sourceBackend.listRecords(userId, zone.id);
 
       if (!targetZone) {
-        // Create zone in target if it doesn't exist
         if (dryRun) {
-          onProgress?.({ zones: 1, records: 0 });
+          zonesSynced++;
+          recordsSynced += sourceRecords.length;
+          onProgress?.({ zones: zonesSynced, records: recordsSynced });
           continue;
         }
         targetZone = await targetBackend.createZone(userId, {
@@ -101,22 +184,18 @@ export async function syncBackends(options: SyncOptions): Promise<SyncResult> {
         });
       }
 
-      // Sync records for this zone
-      const sourceRecords: RecordsResult = await sourceBackend.listRecords(userId, zone.id);
-      const existingTargetRecords = targetZone 
-        ? await targetBackend.listRecords(userId, targetZone.id) 
-        : [];
-
-      const targetRecordMap = new Map(
-        existingTargetRecords.map(r => [r.name + r.type, r.id])
-      );
+      const existingTargetRecords = await targetBackend.listRecords(userId, targetZone.id);
 
       for (const sourceRecord of sourceRecords) {
-        const targetKey = sourceRecord.name + sourceRecord.type;
-        if (targetRecordMap.has(targetKey)) continue; // Skip if exists
+        const matches = existingTargetRecords.filter((record) => record.name === sourceRecord.name && record.type === sourceRecord.type);
+        if (matches.some((record) => record.content === sourceRecord.content)) continue;
+        if (matches.length > 0 && isSingletonRecordType(sourceRecord.type)) {
+          errors.push(`Conflict for ${sourceRecord.name} ${sourceRecord.type} in zone ${zone.name}`);
+          continue;
+        }
 
         if (dryRun) {
-          onProgress?.({ zones: 0, records: 1 });
+          recordsSynced++;
           continue;
         }
 
@@ -150,39 +229,38 @@ export async function writeThroughCreateRecord(
   options: WriteThroughOptions
 ): Promise<DnsRecord> {
   const { primaryBackendId, secondaryBackendIds, userId } = options;
-  const primaryBackend = backendRegistry.get(primaryBackendId);
+  assertValidWriteThroughBackendIds(primaryBackendId, secondaryBackendIds);
+  const registry = options.registry ?? backendRegistry;
+  const primaryBackend = registry.get(primaryBackendId);
   
   if (!primaryBackend) {
     throw new Error(`Primary backend ${primaryBackendId} not found`);
   }
+  for (const secondaryId of secondaryBackendIds) {
+    if (!registry.get(secondaryId)) throw new Error(`Secondary backend ${secondaryId} not found`);
+  }
+  const primaryZone = await getPrimaryZone(primaryBackend, userId, zoneId);
 
   // Create record in primary backend
   const record = await primaryBackend.createRecord(userId, zoneId, input);
 
   // Propagate to secondary backends
-  const errors: string[] = [];
+  const failures: SecondaryFailure[] = [];
+  const successfulSecondaryIds: string[] = [];
   for (const secondaryId of secondaryBackendIds) {
     try {
-      const secondaryBackend = backendRegistry.get(secondaryId);
-      if (!secondaryBackend) continue;
+      const secondaryBackend = registry.get(secondaryId);
+      if (!secondaryBackend) throw new Error(`Secondary backend ${secondaryId} not found`);
 
-      // Find corresponding zone in secondary backend
-      const secondaryZones = await secondaryBackend.listZones(userId);
-      const secondaryZone = secondaryZones.find(z => 
-        z.name === zoneId.replace(/^[^-]+-/, "") || z.id === zoneId
-      );
-
-      if (secondaryZone) {
-        await secondaryBackend.createRecord(userId, secondaryZone.id, input);
-      }
-    } catch (error) {
-      errors.push `${secondaryId}: ${error instanceof Error ? error.message : String(error)}`;
+      const secondaryZone = await ensureSecondaryZone(secondaryBackend, userId, primaryZone);
+      await secondaryBackend.createRecord(userId, secondaryZone.id, input);
+      successfulSecondaryIds.push(secondaryId);
+    } catch {
+      failures.push({ secondaryBackendId: secondaryId, code: "SECONDARY_WRITE_FAILED" });
     }
   }
 
-  if (errors.length > 0) {
-    console.warn(`Write-through propagation failed:`, errors);
-  }
+  if (failures.length > 0) throw partial("create", record, successfulSecondaryIds, failures, userId, zoneId, record.id);
 
   return record;
 }
@@ -202,46 +280,50 @@ export async function writeThroughUpdateRecord(
   options: WriteThroughOptions
 ): Promise<DnsRecord> {
   const { primaryBackendId, secondaryBackendIds, userId } = options;
-  const primaryBackend = backendRegistry.get(primaryBackendId);
+  assertValidWriteThroughBackendIds(primaryBackendId, secondaryBackendIds);
+  const registry = options.registry ?? backendRegistry;
+  const primaryBackend = registry.get(primaryBackendId);
 
   if (!primaryBackend) {
     throw new Error(`Primary backend ${primaryBackendId} not found`);
   }
+  for (const secondaryId of secondaryBackendIds) {
+    if (!registry.get(secondaryId)) throw new Error(`Secondary backend ${secondaryId} not found`);
+  }
+  const primaryZone = await getPrimaryZone(primaryBackend, userId, zoneId);
+  const previousRecord = await primaryBackend.getRecord(userId, zoneId, recordId);
+  if (!previousRecord) throw new Error(`Primary record ${recordId} not found`);
 
   // Update record in primary backend
-  const record = await primaryBackend.updateRecord(userId, recordId, input);
+  const record = await primaryBackend.updateRecord(userId, zoneId, recordId, input);
 
   // Propagate to secondary backends
-  const errors: string[] = [];
+  const failures: SecondaryFailure[] = [];
+  const successfulSecondaryIds: string[] = [];
   for (const secondaryId of secondaryBackendIds) {
     try {
-      const secondaryBackend = backendRegistry.get(secondaryId);
-      if (!secondaryBackend) continue;
+      const secondaryBackend = registry.get(secondaryId);
+      if (!secondaryBackend) throw new Error(`Secondary backend ${secondaryId} not found`);
 
-      // Find corresponding zone in secondary backend
-      const secondaryZones = await secondaryBackend.listZones(userId);
-      const secondaryZone = secondaryZones.find(z => 
-        z.name === zoneId.replace(/^[^-]+-/, "") || z.id === zoneId
+      const secondaryZone = await findSecondaryZone(secondaryBackend, userId, primaryZone.name);
+      if (!secondaryZone) throw new Error(`Secondary zone ${primaryZone.name} not found`);
+      const secondaryRecords = await secondaryBackend.listRecords(userId, secondaryZone.id);
+      const secondaryRecord = secondaryRecords.find(
+        r => r.name === previousRecord.name && r.type === previousRecord.type && r.content === previousRecord.content
       );
 
-      if (secondaryZone) {
-        const secondaryRecords = await secondaryBackend.listRecords(userId, secondaryZone.id);
-        const secondaryRecord = secondaryRecords.find(
-          r => r.name === input.name && r.type === input.type && r.content === input.content
-        );
-
-        if (secondaryRecord) {
-          await secondaryBackend.updateRecord(userId, secondaryRecord.id, input);
-        }
+      if (secondaryRecord) {
+        await secondaryBackend.updateRecord(userId, secondaryZone.id, secondaryRecord.id, input);
+      } else {
+        await secondaryBackend.createRecord(userId, secondaryZone.id, input);
       }
-    } catch (error) {
-      errors.push `${secondaryId}: ${error instanceof Error ? error.message : String(error)}`;
+      successfulSecondaryIds.push(secondaryId);
+    } catch {
+      failures.push({ secondaryBackendId: secondaryId, code: "SECONDARY_WRITE_FAILED" });
     }
   }
 
-  if (errors.length > 0) {
-    console.warn(`Write-through propagation failed:`, errors);
-  }
+  if (failures.length > 0) throw partial("update", record, successfulSecondaryIds, failures, userId, zoneId, record.id);
 
   return record;
 }
@@ -259,52 +341,57 @@ export async function writeThroughDeleteRecord(
   options: WriteThroughOptions
 ): Promise<boolean> {
   const { primaryBackendId, secondaryBackendIds, userId } = options;
-  const primaryBackend = backendRegistry.get(primaryBackendId);
+  assertValidWriteThroughBackendIds(primaryBackendId, secondaryBackendIds);
+  const registry = options.registry ?? backendRegistry;
+  const primaryBackend = registry.get(primaryBackendId);
 
   if (!primaryBackend) {
     throw new Error(`Primary backend ${primaryBackendId} not found`);
   }
+  for (const secondaryId of secondaryBackendIds) {
+    if (!registry.get(secondaryId)) throw new Error(`Secondary backend ${secondaryId} not found`);
+  }
+  const primaryZone = await getPrimaryZone(primaryBackend, userId, zoneId);
 
   // Get record info for propagation
   const record = await primaryBackend.getRecord(userId, zoneId, recordId);
   if (!record) return false;
 
   // Delete from primary backend
-  const deleted = await primaryBackend.deleteRecord(userId, recordId);
+  const deleted = await primaryBackend.deleteRecord(userId, zoneId, recordId);
 
   // Delete from secondary backends
-  const errors: string[] = [];
+  const failures: SecondaryFailure[] = [];
+  const successfulSecondaryIds: string[] = [];
   if (deleted) {
     for (const secondaryId of secondaryBackendIds) {
       try {
-        const secondaryBackend = backendRegistry.get(secondaryId);
-        if (!secondaryBackend) continue;
+        const secondaryBackend = registry.get(secondaryId);
+        if (!secondaryBackend) throw new Error(`Secondary backend ${secondaryId} not found`);
 
-        // Find corresponding zone in secondary backend
-        const secondaryZones = await secondaryBackend.listZones(userId);
-        const secondaryZone = secondaryZones.find(z => 
-          z.name === zoneId.replace(/^[^-]+-/, "") || z.id === zoneId
+        const secondaryZone = await findSecondaryZone(secondaryBackend, userId, primaryZone.name);
+        if (!secondaryZone) throw new Error(`Secondary zone ${primaryZone.name} not found`);
+        const secondaryRecords = await secondaryBackend.listRecords(userId, secondaryZone.id);
+        const secondaryRecord = secondaryRecords.find(
+          r => r.name === record.name && r.type === record.type && r.content === record.content
         );
 
-        if (secondaryZone) {
-          const secondaryRecords = await secondaryBackend.listRecords(userId, secondaryZone.id);
-          const secondaryRecord = secondaryRecords.find(
-            r => r.name === record.name && r.type === record.type && r.content === record.content
-          );
-
-          if (secondaryRecord) {
-            await secondaryBackend.deleteRecord(userId, secondaryZone.id, secondaryRecord.id);
-          }
+        if (secondaryRecord) {
+          await secondaryBackend.deleteRecord(userId, secondaryZone.id, secondaryRecord.id);
         }
-      } catch (error) {
-        errors.push `${secondaryId}: ${error instanceof Error ? error.message : String(error)}`;
+        successfulSecondaryIds.push(secondaryId);
+      } catch {
+        failures.push({ secondaryBackendId: secondaryId, code: "SECONDARY_WRITE_FAILED" });
       }
     }
   }
 
-  if (errors.length > 0) {
-    console.warn(`Write-through propagation failed:`, errors);
-  }
+  if (failures.length > 0) throw partial("delete", deleted, successfulSecondaryIds, failures, userId, zoneId, recordId);
 
   return deleted;
+}
+
+function partial(operation: WriteThroughOperation, primaryResult: DnsRecord | boolean, successfulSecondaryIds: string[], failures: SecondaryFailure[], userId: string, zoneId: string, recordId: string): WriteThroughPartialError {
+  const reconciliationId = createHash("sha256").update(JSON.stringify({ operation, userId, zoneId, recordId, successfulSecondaryIds, failures })).digest("hex");
+  return new WriteThroughPartialError(operation, primaryResult, successfulSecondaryIds, failures, reconciliationId);
 }

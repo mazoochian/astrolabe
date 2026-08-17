@@ -1,4 +1,4 @@
-import type { Zone, DnsRecord, DnsRecordInput } from "~/lib/domain";
+import type { Zone, DnsRecord } from "../../domain.ts";
 
 export interface DnsmasqZoneConfig {
   zoneName: string;
@@ -195,7 +195,7 @@ export function parseDnsmasqConfig(content: string): ParsedDnsmasqConfig {
 function parseDnsmasqLine(line: string): ParsedDnsmasqRecord | null {
   // address=/domain/ip
   if (line.startsWith("address=/")) {
-    const match = line.match(/^address=\/([^\/]+)\/(.+)$/);
+    const match = line.match(/^address=\/([^/]+)\/(.+)$/);
     if (match) {
       return {
         type: "address",

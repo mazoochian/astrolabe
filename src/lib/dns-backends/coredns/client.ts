@@ -25,6 +25,7 @@ export class CoreDnsClient {
     try {
       const response = await fetch(`${this.baseUrl}/reload`, {
         method: "POST",
+        redirect: "error",
         signal: controller.signal,
         headers: {
           "Content-Type": "application/json",
@@ -54,6 +55,7 @@ export class CoreDnsClient {
 
     try {
       const response = await fetch(`${this.baseUrl}/health`, {
+        redirect: "error",
         signal: controller.signal,
       });
 
@@ -72,7 +74,7 @@ export class CoreDnsClient {
         version: data.version || response.headers.get("x-coredns-version") || undefined,
         uptime: data.uptime,
       };
-    } catch (error) {
+    } catch {
       clearTimeout(timeoutId);
       return {
         status: "unhealthy",
@@ -86,6 +88,7 @@ export class CoreDnsClient {
 
     try {
       const response = await fetch(`${this.baseUrl}/metrics`, {
+        redirect: "error",
         signal: controller.signal,
       });
 

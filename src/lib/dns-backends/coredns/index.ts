@@ -1,21 +1,16 @@
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync } from "node:fs";
-import { join, dirname, basename } from "node:path";
-import type { Zone, DnsRecord, DnsRecordInput, ZoneInput } from "~/lib/domain";
-import type { CoreDnsBackendConfig, BackendHealth, BackendStatus } from "../types";
-import { generateZoneFile, parseZoneFile, ZoneFileOptions } from "./zone-file";
-import { CoreDnsClient, createCoreDnsClient } from "./client";
+import { createHash } from "node:crypto";
+import { join, dirname } from "node:path";
+import type { Zone, DnsRecord, DnsRecordInput } from "../../domain.ts";
+import type { CoreDnsBackendConfig, BackendHealth, BackendStatus, ZoneInput, DnsBackend } from "../types.ts";
+import { generateZoneFile, parseZoneFile, type ZoneFileOptions } from "./zone-file.ts";
+import { CoreDnsClient, createCoreDnsClient } from "./client.ts";
+import { validateZoneName } from "../../dns-security.ts";
+import { assertCoreDnsFilesystemPath, generateCoreDnsServerSnippet } from "./server-config.ts";
 
 export interface CoreDnsBackendDeps {
   config: CoreDnsBackendConfig;
   client?: CoreDnsClient;
-}
-
-function generateSerial(): number {
-  const now = new Date();
-  const year = now.getUTCFullYear();
-  const month = String(now.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(now.getUTCDate()).padStart(2, "0");
-  return parseInt(`${year}${month}${day}01`, 10);
 }
 
 function getZoneFilePath(zonesDir: string, zoneName: string): string {
@@ -23,15 +18,33 @@ function getZoneFilePath(zonesDir: string, zoneName: string): string {
   return join(zonesDir, `${safeName}.db`);
 }
 
+function getServerConfigPath(configDir: string, zoneName: string): string {
+  const safeName = zoneName.endsWith(".") ? zoneName.slice(0, -1) : zoneName;
+  return join(configDir, `${safeName}.server`);
+}
+
 function getZoneIdFromFile(fileName: string): string {
   // Extract zone name from filename (e.g., "example.com.db" -> "example.com")
   return fileName.replace(/\.db$/, "");
 }
 
-export function createCoreDnsBackend(config: CoreDnsBackendConfig) {
+function getRecordId(zoneName: string, record: { name: string; type: string; content: string; comment?: string }): string {
+  const persistedId = record.comment?.startsWith("astrolabe-id:")
+    ? record.comment.slice("astrolabe-id:".length)
+    : undefined;
+  if (persistedId) return persistedId;
+
+  const identity = JSON.stringify([zoneName.toLowerCase(), record.name.toLowerCase(), record.type, record.content]);
+  return `coredns-${zoneName}-${createHash("sha256").update(identity).digest("hex").slice(0, 16)}`;
+}
+
+export function createCoreDnsBackend(config: CoreDnsBackendConfig): DnsBackend {
   const client = createCoreDnsClient({ reloadUrl: config.reloadUrl });
   const zonesDir = config.zonesDir;
   const configDir = config.configDir;
+
+  assertCoreDnsFilesystemPath(zonesDir);
+  assertCoreDnsFilesystemPath(configDir);
 
   // Ensure directories exist
   mkdirSync(zonesDir, { recursive: true });
@@ -75,20 +88,35 @@ export function createCoreDnsBackend(config: CoreDnsBackendConfig) {
     writeFileSync(filePath, content, "utf-8");
   }
 
+  async function writeServerConfig(zoneName: string): Promise<void> {
+    const filePath = getServerConfigPath(configDir, zoneName);
+    const content = generateCoreDnsServerSnippet(zoneName, getZoneFilePath(zonesDir, zoneName));
+    writeFileSync(filePath, content, "utf-8");
+  }
+
   async function readZoneFile(zoneName: string): Promise<DnsRecord[]> {
     const filePath = getZoneFilePath(zonesDir, zoneName);
     if (!existsSync(filePath)) return [];
 
     const content = readFileSync(filePath, "utf-8");
     const parsed = parseZoneFile(content, zoneName);
-    return parsed.records.map((r) => ({
-      ...r,
-      zoneId: `coredns-${zoneName}`,
-    }));
+    return parsed.records.flatMap((r): DnsRecord[] => {
+      if (!(["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "CAA"] as string[]).includes(r.type)) return [];
+      return [{ id: getRecordId(zoneName, r), zoneId: `coredns-${zoneName}`,
+        type: r.type as DnsRecord["type"], name: r.name, content: r.content,
+        ttl: r.ttl ? String(r.ttl) : "Auto", proxied: false }];
+    });
   }
 
   async function deleteZoneFile(zoneName: string): Promise<void> {
     const filePath = getZoneFilePath(zonesDir, zoneName);
+    if (existsSync(filePath)) {
+      rmSync(filePath);
+    }
+  }
+
+  async function deleteServerConfig(zoneName: string): Promise<void> {
+    const filePath = getServerConfigPath(configDir, zoneName);
     if (existsSync(filePath)) {
       rmSync(filePath);
     }
@@ -108,7 +136,7 @@ export function createCoreDnsBackend(config: CoreDnsBackendConfig) {
     },
 
     // Zone management
-    async listZones(userId: string): Promise<Zone[]> {
+    async listZones(): Promise<Zone[]> {
       scanZones();
       return Array.from(zoneIndex.values());
     },
@@ -124,6 +152,7 @@ export function createCoreDnsBackend(config: CoreDnsBackendConfig) {
 
     async createZone(userId: string, zoneInput: ZoneInput): Promise<Zone> {
       const zoneName = zoneInput.name.endsWith(".") ? zoneInput.name.slice(0, -1) : zoneInput.name;
+      if (!validateZoneName(zoneName)) throw new Error("Invalid zone name");
 
       // Check if zone already exists
       if (zoneIndex.has(zoneName)) {
@@ -138,6 +167,7 @@ export function createCoreDnsBackend(config: CoreDnsBackendConfig) {
       };
 
       await writeZoneFile(zone, []);
+      await writeServerConfig(zone.name);
       zoneIndex.set(zoneName, zone);
 
       // Trigger CoreDNS reload
@@ -153,6 +183,7 @@ export function createCoreDnsBackend(config: CoreDnsBackendConfig) {
       if (zoneInput.name && zoneInput.name !== zone.name) {
         // Rename zone - create new, delete old
         const newZoneName = zoneInput.name.endsWith(".") ? zoneInput.name.slice(0, -1) : zoneInput.name;
+        if (!validateZoneName(newZoneName)) throw new Error("Invalid zone name");
         const newZone: Zone = {
           ...zone,
           id: `coredns-${newZoneName}`,
@@ -161,7 +192,9 @@ export function createCoreDnsBackend(config: CoreDnsBackendConfig) {
 
         const records = await readZoneFile(zone.name);
         await writeZoneFile(newZone, records);
+        await writeServerConfig(newZone.name);
         await deleteZoneFile(zone.name);
+        await deleteServerConfig(zone.name);
 
         zoneIndex.delete(zone.name);
         zoneIndex.set(newZoneName, newZone);
@@ -182,6 +215,7 @@ export function createCoreDnsBackend(config: CoreDnsBackendConfig) {
       if (!zone) return false;
 
       await deleteZoneFile(zone.name);
+      await deleteServerConfig(zone.name);
       zoneIndex.delete(zone.name);
       await client.reload();
 

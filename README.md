@@ -34,7 +34,39 @@ On first startup, these credentials seed a SQLite user record with a scrypt-hash
 password. Override them with `ASTROLABE_DEMO_EMAIL` and
 `ASTROLABE_DEMO_PASSWORD`. Configure the database location with
 `ASTROLABE_DATABASE_PATH` (defaults to `data/astrolabe.db`) and always set a
-strong, private `ASTROLABE_SESSION_SECRET` in production.
+strong, private `ASTROLABE_SESSION_SECRET` in production. Set a separate strong
+`ASTROLABE_CONFIG_SECRET` before saving backend credentials; Astrolabe uses it
+to encrypt sensitive backend configuration at rest and refuses to persist
+secrets when it is missing. Keep both secrets stable across restarts and do not
+commit them.
+
+Filesystem-backed DNS adapters use administrator-owned roots. Set the absolute
+paths `ASTROLABE_COREDNS_ROOT` and `ASTROLABE_DNSMASQ_ROOT` in production; they
+default to `coredns/` and `dnsmasq/` beside the Astrolabe database for local
+development. Backend settings such as `configDir`, `zonesDir`, and
+`mainConfigPath` are paths relative to a hashed per-user namespace under the
+corresponding root. Astrolabe creates the roots and namespaces as needed and
+rejects absolute paths, traversal, and symlink escapes.
+
+For CoreDNS, add one stable import to the operator-managed Corefile. With
+`ASTROLABE_COREDNS_ROOT=/srv/astrolabe/coredns` and the logical `configDir`
+left as `config`, the import is:
+
+```corefile
+import /srv/astrolabe/coredns/*/config/*.server
+```
+
+In general the glob is
+`$ASTROLABE_COREDNS_ROOT/*/<configDir>/*.server`. Astrolabe creates and removes
+the generated per-zone `.server` snippets; each snippet loads the corresponding
+zone file and polls it for record updates. The administrator root must be an
+absolute path without whitespace or Corefile metacharacters. If the configured
+control URL is used for explicit reloads after zone additions or removals, the
+operator must provide a local or private endpoint that is reachable from the
+Astrolabe process. The repository `docker-compose.yml` is only a development
+scaffold and is not wired as this complete CoreDNS deployment; full container
+mounts, Corefile imports, and control-endpoint networking remain operator
+configuration.
 
 To connect dashboard statistics without adding an analytics database to
 Astrolabe, enable CoreDNS's `prometheus` plugin and configure Prometheus to
@@ -62,11 +94,12 @@ npm run start
 ```bash
 npm test         # Node test runner (session and authentication coverage)
 npm run lint     # ESLint (flat config, solid + typescript-eslint rules)
+npm run typecheck # TypeScript validation without emitting files
 npm run format    # Prettier, writes in place
 ```
 
-GitHub Actions runs the test, lint, and production-build checks for every pull
-request and every push to `main`.
+GitHub Actions runs the test, lint, typecheck, and production-build checks for
+every pull request and every push to `main`.
 
 ## Project structure
 
